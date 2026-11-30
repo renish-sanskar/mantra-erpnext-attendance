@@ -77,6 +77,14 @@ GRANT SELECT ON dbo.tmpdmpTerminalData TO attsync;
 
 The name suggests a temporary dump table that Mantra's software may refill or clear. Every row the app reads is stored in `attendance.db` straight away, so nothing is lost when Mantra clears it, but punches that are cleared before the app reads them are gone. Keep **Auto sync** on, every few minutes.
 
+## Shift Types (Last Sync of Checkin)
+
+In **Settings → Shift Types to update**, the Shift Types of the ERPNext site are listed as soon as the page opens (the ERPNext address, API key and secret must be saved; **Save and load shifts** refreshes the list, and if ERPNext cannot be reached the last list stays). Select one or more (Ctrl+click) and press **Save**. After a sync in which every punch reached ERPNext, the app reports the start time of that sync to Frappe's `kintech_hrms.api.v1.device_sync.report_sync` for each selected shift, as `mantra:<shift>`. Frappe moves the shift's **Last Sync of Checkin** only as far as the oldest report of all its apps and machines (for example Easy TimePro), and never backwards.
+
+The time reported is the sync time, or the oldest value of **Machine table → Last activity column** (Settings, optional) if that is older, so a machine that has not sent its punches to Mantra for days is not missed. Without those two settings the sync time is reported and the run's note says so. Unticking a shift and saving removes this app's `mantra:<shift>` row from Frappe's Device Sync, so it stops holding that shift back.
+
+Nothing is updated if the fetch or a push failed, a punch was unreadable, or no shift is selected. A failed update shows in the run's note and `app.log`; the next sync tries again. The API user needs the HR Manager (or System Manager) role. The time is this PC's local time, so the PC's time zone must match the ERPNext site's.
+
 ## Tests
 
     python test_app.py

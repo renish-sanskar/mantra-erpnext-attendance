@@ -339,4 +339,138 @@ assert app.ingest(rows, app.now()) == (2, 0)
 with app.db() as d:
     assert [tuple(r) for r in d.execute("SELECT latitude, longitude FROM log ORDER BY emp_code")] == [(23.5, 72.5), (None, None)]
 assert b"Latitude" in cl.get("/config").data
+
+# --- Shift Types: "Last Sync of Checkin" of the chosen shifts moves forward, only when the whole run got through
+import itertools, re
+from urllib.parse import unquote
+rep, ids = os.path.join(tmp, "Report.db"), itertools.count()
+create_mock(rep)
+
+
+class Resp:
+    def __init__(self, data, bad=False):
+        self.data, self.bad = data, bad
+
+    def raise_for_status(self):
+        if self.bad:
+            raise requests.HTTPError("500 Server Error")
+
+    def json(self):
+        return {"data": self.data}
+
+
+class ShiftHttp:
+    """Fake ERPNext with Shift Types Day and Night; last = their current Last Sync of Checkin, bad = names that error."""
+    def __init__(self, last=None, bad=()):
+        self.last, self.bad, self.posts = last or {}, set(bad), []
+
+    def get(self, url, **kw):
+        name = unquote(url.split("/Shift Type")[1].lstrip("/"))
+        return Resp({"name": name, "last_sync_of_checkin": self.last.get(name)}, name in self.bad) if name else Resp([{"name": "Day"}, {"name": "Night"}])
+
+    def post(self, url, **kw):
+        if url.endswith(app.FORGET_SYNC_PATH):
+            self.posts.append(("forget", kw["json"]["device_id"]))
+            return Resp({})
+        assert url.endswith(app.REPORT_SYNC_PATH), url
+        self.posts.append(kw["json"])
+        return Resp({}, kw["json"]["shift"] in self.bad)
+
+
+def report_run(push, shifts='["Day", "Night"]', rows=rep, fresh=True, h=None):
+    if fresh:
+        app.DB = os.path.join(tmp, f"rep{next(ids)}.db")
+        app.init()
+        app.set_cfg(m_server="sqlite:" + rows, m_table="tmpdmpTerminalData", m_emp="EmployeeCode", m_time="PunchDateTime", m_state="InOutMode",
+                    start_date="2000-01-01", lookback_days="9999", erp_url="http://x", erp_key="k", erp_secret="s", shifts=shifts)
+    app.push, app.http = push, h or ShiftHttp()
+    return app.http, app.sync("manual")
+
+
+h, msg = report_run(fake_push)  # every punch pushed: both shifts move to the run's start
+with app.db() as d:
+    started = d.execute("SELECT started FROM sync_run").fetchone()[0]
+assert h.posts == [{"device_id": f"{app.APP_ID}:{s}", "shift": s, "synced_upto": started} for s in ("Day", "Night")], h.posts
+assert re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", started)  # local time, same as the punches
+
+one_fails = lambda c, r: ("error", "boom", None, None, None) if r["emp_code"] == "1001" else fake_push(c, r)
+assert report_run(one_fails)[0].posts == []  # one punch failed: nothing moves
+assert report_run(fake_push, shifts="[]")[0].posts == []  # no shift chosen: nothing to update
+
+unreadable = os.path.join(tmp, "Unreadable.db")
+create_mock(unreadable)
+with sqlite3.connect(unreadable) as con:
+    con.execute("INSERT INTO tmpdmpTerminalData VALUES ('1','X','soon','I','Gate-1')")
+assert report_run(fake_push, rows=unreadable)[0].posts == []  # a punch that could not be read is a missing punch
+
+h, msg = report_run(fake_push, h=ShiftHttp(bad={"Day"}))  # one shift errors: the other is still reported, the sync itself is fine
+assert [p["shift"] for p in h.posts] == ["Day", "Night"] and "Last Sync of Checkin not updated for Day" in msg and app.cfg()["last_ok_sync"] != "", msg
+h, msg = report_run(fake_push, fresh=False)  # next run tries again
+assert [p["shift"] for p in h.posts] == ["Day", "Night"]
+
+# a machine that has been silent for days holds the shifts back: they are reported only as far as the slowest one
+with sqlite3.connect(rep) as con:
+    con.execute("CREATE TABLE tblDevice (Name TEXT, LastActivity DATETIME)")
+    con.executemany("INSERT INTO tblDevice VALUES (?, ?)", [("Gate", "2999-01-01 00:00:00"), ("Back door", "2026-11-20 03:04:05")])
+h, msg = report_run(fake_push)
+app.set_cfg(m_act_table="tblDevice", m_act_col="LastActivity")
+h, msg = report_run(fake_push, fresh=False)
+assert [p["synced_upto"] for p in h.posts] == ["2026-11-20 03:04:05"] * 2, h.posts
+app.set_cfg(m_act_col="NoSuchColumn")  # unreadable: report nothing, say why, the sync itself is fine
+h, msg = report_run(fake_push, fresh=False)
+assert h.posts == [] and "machine activity unknown" in msg and app.cfg()["last_ok_sync"] != "", (h.posts, msg)
+with sqlite3.connect(rep) as con:
+    con.execute("UPDATE tblDevice SET LastActivity = NULL")
+app.set_cfg(m_act_col="LastActivity")  # no machine ever heard from
+h, msg = report_run(fake_push, fresh=False)
+assert h.posts == [] and "no machine has a last activity" in msg, (h.posts, msg)
+app.set_cfg(m_act_table="", m_act_col="")  # not set up: the sync time is reported, and the note says so
+h, msg = report_run(fake_push, fresh=False)
+with app.db() as d:
+    started = d.execute("SELECT started FROM sync_run ORDER BY id DESC LIMIT 1").fetchone()[0]
+assert [p["synced_upto"] for p in h.posts] == [started] * 2 and "not set up" in msg, (h.posts, msg)
+
+app.http = ShiftHttp()
+app.sync("webhook", fetch=False)  # no window was read: nothing to update
+assert app.http.posts == []
+
+# --- Settings: load the Shift Types from ERPNext, tick several, save
+app.set_cfg(shifts="[]", shift_names="[]", erp_key="", erp_secret="")
+app.http = ShiftHttp()
+assert b"Shift Types to update" in cl.get("/config").data and b'<option value="Day"' not in cl.get("/config").data  # no ERPNext login yet: no list
+assert b"Machine table" in cl.get("/config").data
+app.set_cfg(erp_key="k", erp_secret="s")
+page = cl.get("/config").data  # the list comes from ERPNext when Settings opens, no button needed
+assert b'<option value="Day" >Day' in page and b'<option value="Night" >Night' in page
+def down_get(*a, **k):
+    raise requests.ConnectionError("down")
+app.http = type("Down", (), {"get": staticmethod(down_get)})()
+assert b'<option value="Day" >Day' in cl.get("/config").data  # ERPNext unreachable: the last list stays
+app.http = ShiftHttp()
+assert b"Found 2 Shift Types" in cl.post("/shifts/load", follow_redirects=True).data
+page = cl.get("/config").data
+assert b'<option value="Day" >Day' in page and b'<option value="Night" >Night' in page  # listed, none selected
+cl.post("/config", data={"shifts_shown": "1", "shifts": ["Night", "Day"]})
+assert json.loads(app.cfg()["shifts"]) == ["Night", "Day"] and b'value="Night" selected' in cl.get("/config").data
+cl.post("/config", data={"m_server": "x"})  # a form without the select leaves the choice alone
+assert json.loads(app.cfg()["shifts"]) == ["Night", "Day"]
+app.http = ShiftHttp()
+cl.post("/config", data={"shifts_shown": "1", "shifts": ["Night"]})  # Day unticked: this app is taken out of Day in Frappe
+assert app.http.posts == [("forget", f"{app.APP_ID}:Day")], app.http.posts
+cl.post("/config", data={"shifts_shown": "1"})  # select shown, nothing ticked: none
+assert app.cfg()["shifts"] == "[]" and app.http.posts[-1] == ("forget", f"{app.APP_ID}:Night")
+app.http = real_http
+
+# --- start-up banner: URLs and settings, never a secret
+import contextlib, io
+app.set_cfg(erp_url="http://erp.test:8002", erp_key="KEY-123", erp_secret="SECRET-456", m_pass="PW-789", m_server="srv", m_db="PayTime",
+            m_table="tmpDmpTerminalData", shifts='["Day"]', auto_sync="1", interval_min="7")
+out = io.StringIO()
+with contextlib.redirect_stdout(out):
+    app.banner(5001)
+text = out.getvalue()
+for want in ("http://localhost:5001", "/api/punches?token=<token in Settings>", "http://erp.test:8002", "srv / PayTime / tmpDmpTerminalData", "on, every 7 min", "Day"):
+    assert want in text, (want, text)
+for secret in ("KEY-123", "SECRET-456", "PW-789", app.cfg()["webhook_token"]):
+    assert secret not in text, secret
 print("OK")

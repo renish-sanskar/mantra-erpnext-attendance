@@ -1,7 +1,8 @@
 from contextlib import closing, contextmanager
-import csv, hmac, io, json, os, re, secrets, sqlite3, threading, time
+import csv, hmac, io, json, os, re, secrets, socket, sqlite3, threading, time
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from urllib.parse import quote
 import requests
 from flask import Flask, Response, flash, jsonify, redirect, render_template_string, request, url_for
 
@@ -19,6 +20,8 @@ DEFAULTS = {
     "m_cols": "[]", "m_sample": "[]", "m_values": "{}",  # filled in by "Save and read columns"
     "erp_url": "http://localhost:8000", "erp_key": "", "erp_secret": "",
     "employee_field": "attendance_device_id",  # Employee field holding the punch code
+    "m_act_table": "", "m_act_col": "",  # optional: Mantra table + column holding each machine's last activity time (see README)
+    "shifts": "[]", "shift_names": "[]",  # Shift Types whose Last Sync of Checkin we move (JSON lists); the second is what "Load shifts" found
     "start_date": datetime.now().strftime("%Y-%m-%d"),  # first sync reads from here
     "interval_min": "5", "auto_sync": "0", "alt_inout": "0", "min_gap": "0", "last_sync": "", "lookback_days": "1",
     "webhook_token": secrets.token_urlsafe(16), "last_ok_sync": "",
@@ -149,6 +152,10 @@ class Mantra:
         cur = self.run(f"SELECT DISTINCT {top}{self.q(col)} FROM {self.q(self.table)}{lim}")
         return [("(empty)" if r[0] is None else str(r[0]).strip()) for r in cur.fetchall()]
 
+    def last_activity(self, table, col):
+        """Oldest value of col in table: the machine that has been silent longest."""
+        return self.run(f"SELECT MIN({self.q(col)}) FROM {self.q(table)}").fetchone()[0]
+
     def rows(self, c, since):
         want = list(dict.fromkeys(c[k] for k in FIELDS if c[k]))
         tc = self.q(c["m_time"])
@@ -255,6 +262,56 @@ def push_row(c, row, run_id):
                      attempts=attempts+1, run_id=?, updated=? WHERE tx_id=?""",
                   (res[0], res[1], res[2], res[3], res[4], run_id, now(), row["tx_id"]))
     return res[0], down
+
+
+def shift_url(c, shift=""):
+    return c["erp_url"].rstrip("/") + "/api/resource/Shift Type" + ("/" + quote(shift, safe="") if shift else "")
+
+
+REPORT_SYNC_PATH = "/api/method/kintech_hrms.api.v1.device_sync.report_sync"
+APP_ID = "mantra"  # one "Device Sync" row per (this app, shift) in Frappe; it moves each shift to the OLDEST of its rows, so a slower app is never overtaken
+
+
+FORGET_SYNC_PATH = "/api/method/kintech_hrms.api.v1.device_sync.forget_sync"
+
+
+def forget_shifts(c, shifts):
+    """Take this app out of the given shifts in Frappe, so its old report stops holding them back. -> note about failures, or ''."""
+    h, fails = {"Authorization": f"token {c['erp_key']}:{c['erp_secret']}"}, []
+    for shift in sorted(shifts):
+        try:
+            http.post(c["erp_url"].rstrip("/") + FORGET_SYNC_PATH, headers=h, timeout=30, json={"device_id": f"{APP_ID}:{shift}"}).raise_for_status()
+        except Exception as e:  # the row can also be deleted by hand in Device Sync
+            app.logger.error("Could not remove %s:%s from Frappe: %s", APP_ID, shift, e)
+            fails.append(f"{shift} ({e})")
+    return "Could not remove from Frappe: " + ", ".join(fails) + ". Delete its Device Sync row there." if fails else ""
+
+
+def machines_synced_upto(c):
+    """Oldest "last activity" of the Mantra machines (Settings: machine table and column), or None when that is not set up.
+
+    The sync time says when this app read the table, not when the machines last sent their punches to it: a machine
+    offline for days would still show everything as in. -> datetime"""
+    if not (c["m_act_table"].strip() and c["m_act_col"].strip()):
+        return None
+    with closing(Mantra(c)) as m:
+        seen = m.last_activity(c["m_act_table"], c["m_act_col"])
+    if seen is None:
+        raise ValueError("no machine has a last activity time")
+    return parse_time(seen)
+
+
+def update_shifts(c, upto):
+    """Tell Frappe the chosen Shift Types are fully synced up to upto (YYYY-MM-DD HH:MM:SS, site local time). -> note about failures, or ''."""
+    h, fails = {"Authorization": f"token {c['erp_key']}:{c['erp_secret']}"}, []
+    for shift in json.loads(c["shifts"] or "[]"):
+        try:
+            http.post(c["erp_url"].rstrip("/") + REPORT_SYNC_PATH, headers=h, timeout=30,
+                      json={"device_id": f"{APP_ID}:{shift}", "shift": shift, "synced_upto": upto[:19]}).raise_for_status()
+        except Exception as e:  # not a sync failure: the next run sends a later time
+            app.logger.error("Last Sync of Checkin not updated for %r: %s", shift, e)
+            fails.append(f"{shift} ({e})")
+    return "Last Sync of Checkin not updated for " + ", ".join(fails) if fails else ""
 
 
 TIME_FORMATS = ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%d-%m-%Y %H:%M:%S", "%d/%m/%Y %H:%M:%S", "%Y-%m-%d %H:%M", "%d-%m-%Y %H:%M")
@@ -377,6 +434,7 @@ def sync(trigger="manual", fetch=True, fetched=0):
             run_id = d.execute("INSERT INTO sync_run(started, trigger) VALUES(?,?)", (started, trigger)).lastrowid
         n = {"ok": 0, "duplicate": 0, "error": 0}
         note, ok = "", True
+        bad = 0
         if fetch:
             try:
                 since = datetime.strptime(c["start_date"], "%Y-%m-%d")
@@ -407,6 +465,15 @@ def sync(trigger="manual", fetch=True, fetched=0):
             note, ok = (note + f" Push failed: {e}").strip()[:300], False
         if ok and not n["error"]:
             set_cfg(last_ok_sync=now())  # "last sync" on the dashboard: only when every punch got through
+        if fetch and ok and not n["error"] and not bad and json.loads(c["shifts"] or "[]"):  # whole window read and every punch is in ERPNext: report how far the chosen shifts are in
+            try:
+                seen = machines_synced_upto(c)  # a machine that has not sent its punches to Mantra for days holds the shifts back
+                upto = started if seen is None else min(started, seen.strftime("%Y-%m-%d %H:%M:%S"))
+                note = f"{note} {update_shifts(c, upto)}" + ("" if seen is not None else " Machine activity is not set up in Settings: the sync time was reported.")
+            except Exception as e:  # not a sync failure: the next run tries again
+                app.logger.error("Machine activity unknown: %s", e)
+                note = f"{note} Shifts not updated, machine activity unknown: {e}"
+            note = note.strip()[:300]
         with db() as d:
             d.execute("UPDATE sync_run SET finished=?, fetched=?, ok=?, duplicate=?, error=?, note=? WHERE id=?",
                       (now(), fetched, n["ok"], n["duplicate"], n["error"], note, run_id))
@@ -573,6 +640,11 @@ pre{background:var(--soft);border:1px solid var(--line);border-radius:6px;paddin
 {{colpick('m_lat','Latitude','Optional. Decimal degrees (-90 to 90). Sent to ERPNext with the check-in.')}}
 {{colpick('m_name','Employee name','Optional. Only shown in the Punches list.')}}</div>
 {% if sample %}<h3 style="margin-top:22px">{{sample|length}} rows of the table (the first {{sample_max}} are shown; use Console for more)</h3><div class=tw style="margin-top:8px;max-height:480px;overflow-y:auto"><table><tr>{% for k in sample[0] %}<th>{{k}}{% endfor %}</tr>{% for r in sample %}<tr>{% for v in r.values() %}<td>{{v}}{% endfor %}</tr>{% endfor %}</table></div>{% endif %}</section>
+<section class=panel><h3>Shift Types to update</h3><p class=sub>After a sync in which every punch reached ERPNext, “Last Sync of Checkin” of the selected Shift Types is reported to ERPNext as synced up to the start of that sync. ERPNext moves a shift only as far as the slowest of its machines and apps, and never backwards. Hold Ctrl to select several. Press “Save and load shifts” to list the Shift Types of the ERPNext site.</p>
+<input type=hidden name=shifts_shown value=1>
+<div class=two><label>Machine table (optional)<input name=m_act_table value="{{c.m_act_table}}" placeholder="e.g. PayTime.tblDevice"><small>Table listing your machines, with the time each last sent punches to Mantra. The shifts are then reported only as far as the slowest machine, so a machine offline for days is not missed. Empty: the sync time is reported.</small></label>
+<label>Last activity column<input name=m_act_col value="{{c.m_act_col}}" placeholder="e.g. LastActivity"></label></div>
+<label style="margin-top:8px"><select name=shifts multiple size=6 style="height:auto;padding:6px 8px">{% for s in shift_names %}<option value="{{s}}" {{'selected' if s in chosen}}>{{s}}{% endfor %}</select></label></section>
 <section class=panel><h3>Schedule</h3><div class=two>
 <label>Auto sync<select name=auto_sync><option value=1 {{'selected' if c.auto_sync=='1'}}>On<option value=0 {{'selected' if c.auto_sync!='1'}}>Off</select></label>
 <label>Run every (minutes)<input type=number min=1 name=interval_min value="{{c.interval_min}}"></label>
@@ -582,7 +654,7 @@ pre{background:var(--soft);border:1px solid var(--line);border-radius:6px;paddin
 <label style="margin-top:8px"><input readonly onclick="this.select()" value="{{request.host_url}}api/punches?token={{c.webhook_token}}"></label>
 <pre>[{"emp_code": "1234", "punch_time": "2026-11-25 09:00:00", "log_type": "IN", "device": "Gate-1", "name": "Asha Patel", "latitude": 23.0225, "longitude": 72.5714}]</pre>
 <p class=sub style="margin-top:8px">emp_code and punch_time are required. log_type (IN or OUT), device and name are optional.</p></section>
-<div class=bar2><button>Save</button><button class=alt formaction="{{url_for('mantra_detect')}}">Save and read columns</button><button class=alt formaction="{{url_for('test_erp')}}">Save and test ERPNext</button></div></form>
+<div class=bar2><button>Save</button><button class=alt formaction="{{url_for('mantra_detect')}}">Save and read columns</button><button class=alt formaction="{{url_for('test_erp')}}">Save and test ERPNext</button><button class=alt formaction="{{url_for('load_shifts')}}">Save and load shifts</button></div></form>
 {% endif %}
 {% if running and page in ('dash','runs') %}<script>setTimeout(()=>location.reload(),3000)</script>{% endif %}
 </main></body></html>"""
@@ -720,7 +792,13 @@ def save_form():
             f.pop(secret, None)
     if f.get("start_date") and f["start_date"] != cfg()["start_date"]:
         f["last_sync"] = ""  # new start date -> next sync re-pulls from it (already-pushed punches are skipped)
+    removed = set()
+    if "shifts_shown" in f:  # the select was on the page: nothing ticked means none, not "unchanged"
+        removed = set(json.loads(cfg()["shifts"] or "[]")) - set(request.form.getlist("shifts"))
+        f["shifts"] = json.dumps(request.form.getlist("shifts"))
     set_cfg(**{k: v.strip() for k, v in f.items() if k in DEFAULTS})
+    if removed and (note := forget_shifts(cfg(), removed)):  # an unticked shift must not stay held back by this app's old report
+        flash(note)
 
 
 @app.route("/config", methods=["GET", "POST"])
@@ -730,7 +808,36 @@ def cfg_page():
         flash("Saved")
         return redirect(url_for("cfg_page"))
     c = cfg()
-    return render("cfg", cols=json.loads(c["m_cols"]), sample=json.loads(c["m_sample"]), sample_max=SAMPLE_ROWS, values=json.loads(c["m_values"]))
+    if c["erp_key"] and c["erp_secret"]:  # the shift list comes straight from ERPNext; a slow or unreachable site just keeps the last list
+        try:
+            fetch_shifts(c, 5)
+            c = cfg()
+        except Exception:
+            pass
+    chosen = json.loads(c["shifts"])
+    return render("cfg", cols=json.loads(c["m_cols"]), sample=json.loads(c["m_sample"]), sample_max=SAMPLE_ROWS, values=json.loads(c["m_values"]),
+                  chosen=chosen, shift_names=sorted(set(json.loads(c["shift_names"])) | set(chosen)))
+
+
+def fetch_shifts(c, timeout=30):
+    """Names of all Shift Types on the ERPNext site; also remembered in Settings."""
+    r = http.get(shift_url(c), headers={"Authorization": f"token {c['erp_key']}:{c['erp_secret']}"},
+                 params={"fields": '["name"]', "limit_page_length": 0}, timeout=timeout)
+    r.raise_for_status()
+    names = [s["name"] for s in r.json()["data"]]
+    set_cfg(shift_names=json.dumps(names))
+    return names
+
+
+@app.route("/shifts/load", methods=["POST"])
+def load_shifts():
+    save_form()
+    try:
+        flash(f"Found {len(fetch_shifts(cfg()))} Shift Types. Select the ones to update and press Save.")
+    except Exception as e:
+        flash(f"Could not load Shift Types from ERPNext: {e}")
+    return redirect(url_for("cfg_page"))
+
 
 @app.route("/mantra/detect", methods=["POST"])
 def mantra_detect():
@@ -774,8 +881,29 @@ def test_erp():
     return redirect(url_for("cfg_page"))
 
 
+def banner(port):
+    """Print where this app can be opened and what it talks to (no passwords, keys or tokens), so app.log shows it after every start."""
+    c = cfg()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))  # sends nothing: only picks this PC's LAN address
+            lan = s.getsockname()[0]
+    except OSError:
+        lan = ""
+    host = lan or "localhost"
+    rows = [("Open here", f"http://localhost:{port}")] + ([("Open on LAN", f"http://{lan}:{port}")] if lan else []) + [
+        ("Punch API", f"POST http://{host}:{port}/api/punches?token=<token in Settings>"),
+        ("ERPNext", c["erp_url"]),
+        ("Mantra DB", " / ".join(filter(None, [c["m_server"], c["m_db"], c["m_table"]])) or "not set in Settings"),
+        ("Auto sync", f"on, every {c['interval_min']} min" if c["auto_sync"] == "1" else "off"),
+        ("Shifts", ", ".join(json.loads(c["shifts"] or "[]")) or "none selected")]
+    print(f"Attendance Sync (Mantra -> ERPNext) started {now()}", *[f"  {k:<14}{v}" for k, v in rows], sep="\n", flush=True)
+
+
 init()
 if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5001))
+    banner(port)
     threading.Thread(target=scheduler, daemon=True).start()
     from waitress import serve
-    serve(app, host="0.0.0.0", port=int(os.environ.get("PORT", 5001)))
+    serve(app, host="0.0.0.0", port=port)
