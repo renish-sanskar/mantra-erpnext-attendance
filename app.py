@@ -19,6 +19,7 @@ DEFAULTS = {
     "m_emp": "", "m_time": "", "m_state": "", "m_device": "", "m_name": "", "m_lat": "", "m_lng": "",  # which table column holds what
     "m_cols": "[]", "m_sample": "[]", "m_values": "{}",  # filled in by "Save and read columns"
     "erp_url": "http://localhost:8000", "erp_key": "", "erp_secret": "",
+    "device_field": "custom_device_id",  # Employee field holding the punching device's id
     "employee_field": "attendance_device_id",  # Employee field holding the punch code
     "m_act_table": "", "m_act_col": "",  # optional: Mantra table + column holding each machine's last activity time (see README)
     "shifts": "[]", "shift_names": "[]",  # Shift Types whose Last Sync of Checkin we move (JSON lists); the second is what "Load shifts" found
@@ -212,26 +213,28 @@ class ERPDown(Exception):
     """ERPNext unreachable / rejecting our credentials: not a problem with this one punch."""
 
 
-def active_employee(c, code):
-    """Employee id for a punch code, Active employees only (HRMS alone would also match someone who left). Cached per sync."""
+
+def active_employee(c, code, device):
+    """Employee id for a punch code AND device id, Active employees only (HRMS alone would also match someone who left). Cached per sync."""
     cache = c.setdefault("_emp", {})
-    if code not in cache:
+    key = (code, device)
+    if key not in cache:
         r = http.get(c["erp_url"].rstrip("/") + "/api/resource/Employee",
                      headers={"Authorization": f"token {c['erp_key']}:{c['erp_secret']}"},
-                     params={"filters": json.dumps([[c["employee_field"], "=", code], ["status", "=", "Active"]]),
+                     params={"filters": json.dumps([[c["employee_field"], "=", code], [c["device_field"], "=", device], ["status", "=", "Active"]]),
                              "fields": '["name"]', "limit_page_length": 1}, timeout=30)
         if not r.ok:
             raise ERPDown(f"Employee lookup HTTP {r.status_code}: {r.text[:300]}")
         data = r.json().get("data") or []
-        cache[code] = data[0]["name"] if data else None
-    return cache[code]
+        cache[key] = data[0]["name"] if data else None
+    return cache[key]
 
 
 def push(c, row):
     """-> (status, message, employee, employee_name, checkin_name)"""
-    emp = active_employee(c, row["emp_code"])
+    emp = active_employee(c, row["emp_code"], row["device"])
     if not emp:
-        return "error", f"No active Employee with {c['employee_field']} = {row['emp_code']}", None, None, None
+        return "error", f"No active Employee with {c['employee_field']} = {row['emp_code']} and {c['device_field']} = {row['device']}", None, None, None
     doc = {"employee": emp, "time": row["punch_time"], "log_type": row["log_type"], "device_id": row["device"]}
     for k in ("latitude", "longitude"):  # ERPNext derives geolocation and checks the shift-location radius from these
         if row[k] is not None:
@@ -465,7 +468,7 @@ def sync(trigger="manual", fetch=True, fetched=0):
             note, ok = (note + f" Push failed: {e}").strip()[:300], False
         if ok and not n["error"]:
             set_cfg(last_ok_sync=now())  # "last sync" on the dashboard: only when every punch got through
-        if fetch and ok and not n["error"] and not bad and json.loads(c["shifts"] or "[]"):  # whole window read and every punch is in ERPNext: report how far the chosen shifts are in
+        if fetch and ok and n["ok"] and not n["error"] and not bad and json.loads(c["shifts"] or "[]"):  # whole window read and every punch is in ERPNext: report how far the chosen shifts are in
             try:
                 seen = machines_synced_upto(c)  # a machine that has not sent its punches to Mantra for days holds the shifts back
                 upto = started if seen is None else min(started, seen.strftime("%Y-%m-%d %H:%M:%S"))
@@ -626,7 +629,8 @@ pre{background:var(--soft);border:1px solid var(--line);border-radius:6px;paddin
 <label>Site address<input name=erp_url value="{{c.erp_url}}" placeholder="http://localhost:8000"></label>
 <label>API key<input name=erp_key value="{{c.erp_key}}" autocomplete=off></label>
 <label>API secret<input type=password name=erp_secret autocomplete=new-password placeholder="{{'saved – leave blank to keep' if c.erp_secret}}"></label>
-<label>Employee field with the punch code<input name=employee_field value="{{c.employee_field}}"><small>The punch code from the Mantra table is matched to this field on the Employee.</small></label></section></div>
+<label>Employee field with the punch code<input name=employee_field value="{{c.employee_field}}"><small>The punch code from the Mantra table is matched to this field on the Employee.</small></label>
+<label>Employee field with the device id<input name=device_field value="{{c.device_field}}"><small>The device id of the punch is matched to this field on the Employee.</small></label></section></div>
 <section class=panel><h3>Columns</h3><p class=sub>Tell the app which column of the table holds what. Press “Save and read columns” to list them.</p>
 {% if c.m_state and values.get(c.m_state, [])|length == 1 %}<div class=msg style="border-left-color:var(--warn);margin:14px 0 0">The column “{{c.m_state}}” has only one value ({{values[c.m_state][0]}}), so every punch would be marked that way. Choose (none) for In / Out and each person’s punches will alternate In, Out, In… during the day.</div>{% endif %}
 <div class=two>
@@ -649,7 +653,9 @@ pre{background:var(--soft);border:1px solid var(--line);border-radius:6px;paddin
 <label>Auto sync<select name=auto_sync><option value=1 {{'selected' if c.auto_sync=='1'}}>On<option value=0 {{'selected' if c.auto_sync!='1'}}>Off</select></label>
 <label>Run every (minutes)<input type=number min=1 name=interval_min value="{{c.interval_min}}"></label>
 <label>Re-read the last (days)<input type=number min=0 name=lookback_days value="{{c.lookback_days}}"><small>Each sync also re-reads this many days before the last sync, to catch rows that reached the table late (for example from a machine that was offline). Punches already stored are skipped. Use 0 to switch it off.</small></label>
-<label>Start syncing from<input type=date name=start_date value="{{c.start_date}}"><small>If you change this date, the next sync reads everything since then again. Punches already in ERPNext are skipped.</small></label></div></section>
+<label>Start syncing from<input type=date name=start_date value="{{c.start_date}}"><small>If you change this date, the next sync reads everything since then again. Punches already in ERPNext are skipped.</small></label>
+<label>Last successful sync<input readonly value="{{c.last_ok_sync or 'never'}}"></label>
+<label>Last pull from Mantra<input readonly value="{{c.last_sync or 'never'}}"></label></div></section>
 <section class=panel><h3>Receive punches by POST</h3><p class=sub>Any machine or script can send punches in the standard payload (a JSON list) to this address. Click it to select:</p>
 <label style="margin-top:8px"><input readonly onclick="this.select()" value="{{request.host_url}}api/punches?token={{c.webhook_token}}"></label>
 <pre>[{"emp_code": "1234", "punch_time": "2026-11-25 09:00:00", "log_type": "IN", "device": "Gate-1", "name": "Asha Patel", "latitude": 23.0225, "longitude": 72.5714}]</pre>

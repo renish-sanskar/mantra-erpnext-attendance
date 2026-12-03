@@ -100,13 +100,13 @@ class FakeHttp:
         return type("R", (), {"ok": True, "status_code": 200, "text": "", "json": lambda s: {"data": {"name": "EC-1", "employee": "HR-EMP-1", "employee_name": "A"}}})()
 
 
-c0 = {"erp_url": "http://x", "erp_key": "k", "erp_secret": "s", "employee_field": "attendance_device_id"}
+c0 = {"erp_url": "http://x", "erp_key": "k", "erp_secret": "s", "employee_field": "attendance_device_id", "device_field": "custom_device_id"}
 app.http = FakeHttp(data=[{"name": "HR-EMP-1"}])
-assert app.active_employee(c0, "55") == "HR-EMP-1" and app.active_employee(c0, "55") == "HR-EMP-1" and len(seen) == 1
-assert seen[0] == [["attendance_device_id", "=", "55"], ["status", "=", "Active"]]
+assert app.active_employee(c0, "55", "1") == "HR-EMP-1" and app.active_employee(c0, "55", "1") == "HR-EMP-1" and len(seen) == 1
+assert seen[0] == [["attendance_device_id", "=", "55"], ["custom_device_id", "=", "1"], ["status", "=", "Active"]]
 app.http = FakeHttp(data=[])
-assert app.active_employee(c0, "66") is None
-assert app.push(c0, {"emp_code": "66"})[:2] == ("error", "No active Employee with attendance_device_id = 66")
+assert app.active_employee(c0, "66", "1") is None
+assert app.push(c0, {"emp_code": "66", "device": "1"})[:2] == ("error", "No active Employee with attendance_device_id = 66 and custom_device_id = 1")
 # the check-in goes out in the same format as the old sync script: POST /api/resource/Employee Checkin with the punch's own time
 app.http = FakeHttp(data=[{"name": "HR-EMP-1"}])
 row = {"emp_code": "88", "punch_time": "2020-08-20 16:32:00", "log_type": "IN", "device": "1", "latitude": None, "longitude": None}
@@ -117,7 +117,7 @@ app.push(dict(c0), {**row, "latitude": 23.5, "longitude": 72.5})
 assert posted[-1][1]["latitude"] == 23.5 and posted[-1][1]["longitude"] == 72.5
 app.http = FakeHttp(status=403)
 try:
-    app.active_employee(c0, "77")
+    app.active_employee(c0, "77", "1")
     raise SystemExit("should have raised")
 except app.ERPDown:
     pass
@@ -387,6 +387,12 @@ def report_run(push, shifts='["Day", "Night"]', rows=rep, fresh=True, h=None):
     return app.http, app.sync("manual")
 
 
+def again(push):  # same rows, pushed again
+    with app.db() as d:
+        d.execute("UPDATE log SET status='pending'")
+    return report_run(push, fresh=False)
+
+
 h, msg = report_run(fake_push)  # every punch pushed: both shifts move to the run's start
 with app.db() as d:
     started = d.execute("SELECT started FROM sync_run").fetchone()[0]
@@ -405,8 +411,7 @@ assert report_run(fake_push, rows=unreadable)[0].posts == []  # a punch that cou
 
 h, msg = report_run(fake_push, h=ShiftHttp(bad={"Day"}))  # one shift errors: the other is still reported, the sync itself is fine
 assert [p["shift"] for p in h.posts] == ["Day", "Night"] and "Last Sync of Checkin not updated for Day" in msg and app.cfg()["last_ok_sync"] != "", msg
-h, msg = report_run(fake_push, fresh=False)  # next run tries again
-assert [p["shift"] for p in h.posts] == ["Day", "Night"]
+assert report_run(fake_push, fresh=False)[0].posts == []  # nothing new reached ERPNext this run: the shifts are not touched
 
 # a machine that has been silent for days holds the shifts back: they are reported only as far as the slowest one
 with sqlite3.connect(rep) as con:
@@ -414,18 +419,18 @@ with sqlite3.connect(rep) as con:
     con.executemany("INSERT INTO tblDevice VALUES (?, ?)", [("Gate", "2999-01-01 00:00:00"), ("Back door", "2026-11-20 03:04:05")])
 h, msg = report_run(fake_push)
 app.set_cfg(m_act_table="tblDevice", m_act_col="LastActivity")
-h, msg = report_run(fake_push, fresh=False)
+h, msg = again(fake_push)
 assert [p["synced_upto"] for p in h.posts] == ["2026-11-20 03:04:05"] * 2, h.posts
 app.set_cfg(m_act_col="NoSuchColumn")  # unreadable: report nothing, say why, the sync itself is fine
-h, msg = report_run(fake_push, fresh=False)
+h, msg = again(fake_push)
 assert h.posts == [] and "machine activity unknown" in msg and app.cfg()["last_ok_sync"] != "", (h.posts, msg)
 with sqlite3.connect(rep) as con:
     con.execute("UPDATE tblDevice SET LastActivity = NULL")
 app.set_cfg(m_act_col="LastActivity")  # no machine ever heard from
-h, msg = report_run(fake_push, fresh=False)
+h, msg = again(fake_push)
 assert h.posts == [] and "no machine has a last activity" in msg, (h.posts, msg)
 app.set_cfg(m_act_table="", m_act_col="")  # not set up: the sync time is reported, and the note says so
-h, msg = report_run(fake_push, fresh=False)
+h, msg = again(fake_push)
 with app.db() as d:
     started = d.execute("SELECT started FROM sync_run ORDER BY id DESC LIMIT 1").fetchone()[0]
 assert [p["synced_upto"] for p in h.posts] == [started] * 2 and "not set up" in msg, (h.posts, msg)

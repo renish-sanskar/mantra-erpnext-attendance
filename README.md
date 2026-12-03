@@ -27,7 +27,7 @@ One punch is one JSON object. Send a list of them to `/api/punches`, or let the 
 | `log_type` | no | `IN` or `OUT` (any case). In the API any other value makes the punch unreadable. The database reader also understands `I`, `O`, `0`, `1`, `Check In`, `Check Out` |
 | `latitude` | no | Number from -90 to 90 (also `lat`). Sent to ERPNext, which fills in the Geolocation and checks the Shift Location radius when "Allow geolocation tracking" is on in HR Settings |
 | `longitude` | no | Number from -180 to 180 (also `lng`, `lon`, `long`). Send it together with `latitude` |
-| `device` | no | Machine or gate name. Sent to ERPNext as the device id |
+| `device` | no | Machine id. Matched to the Employee's **Device ID** field (default `custom_device_id`) and sent to ERPNext as the device id |
 | `name` | no | Shown in the Punches list only |
 
 Rules:
@@ -45,11 +45,11 @@ Rules:
 2. Right-click `install_windows.bat` and choose **Run as administrator**. It creates the virtual environment, adds a startup task (`MantraSync`) that starts the app at every boot, opens port 5001 and starts it now. Output goes to `app.log`.
 3. Open http://localhost:5001 → **Settings**.
 4. Under **Mantra database** enter the SQL Server (for example `.\Mantra2022`, where the dot means this PC), database, username, password and table. Press **Save and read columns**. The app lists the table's columns and its first rows, and picks the likely ones.
-5. Check the **Columns** choices: employee code and punch date/time are required, In/Out, device, name, latitude and longitude are optional (choose latitude and longitude together; they are sent to ERPNext). Press **Save**.
+5. Check the **Columns** choices: employee code and punch date/time are required. Choose **Device** too (it must match the Employee's Device ID in ERPNext). In/Out, name, latitude and longitude are optional (choose latitude and longitude together; they are sent to ERPNext). Press **Save**.
 
    **If the machine records every punch as In:** the In / Out dropdown shows the values found in each column. A column with only one value (for example `IN` on every row) says nothing about In or Out, so the app does not pick it. Leave **In / Out** at `(none)`: each person's punches then alternate **In, Out, In…** during the day (first punch In, second Out, and so on). A forgotten punch flips the rest of that day, so check the Punches list now and then.
-6. Under **ERPNext** enter the site address, API key and secret, and the Employee field that holds the punch code. Press **Save and test ERPNext**.
-7. Set **Start syncing from**, turn **Auto sync** on, and press **Sync now** on the dashboard.
+6. Under **ERPNext** enter the site address, API key and secret, the Employee field that holds the punch code (default `attendance_device_id`) and the Employee field that holds the device id (default `custom_device_id`, label **Device ID**). Press **Save and test ERPNext**.
+7. Set **Start syncing from**, turn **Auto sync** on, and press **Sync now** on the dashboard. **Last successful sync** and **Last pull from Mantra** are shown in Settings too, read only.
 
 **Re-read the last (days)** (under Schedule, default 1): each sync also re-reads this many days before the last sync, to catch rows that reached the table late, for example from a machine that was offline. Set it to at least the number of days a machine can stay offline. Stored punches are skipped, so nothing is pushed twice. 0 turns it off.
 
@@ -83,7 +83,7 @@ In **Settings → Shift Types to update**, the Shift Types of the ERPNext site a
 
 The time reported is the sync time, or the oldest value of **Machine table → Last activity column** (Settings, optional) if that is older, so a machine that has not sent its punches to Mantra for days is not missed. Without those two settings the sync time is reported and the run's note says so. Unticking a shift and saving removes this app's `mantra:<shift>` row from Frappe's Device Sync, so it stops holding that shift back.
 
-Nothing is updated if the fetch or a push failed, a punch was unreadable, or no shift is selected. A failed update shows in the run's note and `app.log`; the next sync tries again. The API user needs the HR Manager (or System Manager) role. The time is this PC's local time, so the PC's time zone must match the ERPNext site's.
+Shifts are updated only in a sync in which at least one punch was actually pushed to ERPNext. A sync with no new punches leaves **Last Sync of Checkin** as it is. Also nothing is updated if the fetch or a push failed, a punch was unreadable, or no shift is selected. A failed update shows in the run's note and `app.log`; the next sync tries again. The API user needs the HR Manager (or System Manager) role. The time is this PC's local time, so the PC's time zone must match the ERPNext site's.
 
 ## Tests
 
@@ -93,6 +93,6 @@ Nothing is updated if the fetch or a push failed, a punch was unreadable, or no 
 
 - The site has no login. Run it on a trusted network only.
 - The SQL password and ERPNext secret are saved in plain text in `attendance.db`, which is not part of the repository.
-- A punch is matched only to an **Active** Employee. Punches for an unknown or inactive code show as Failed ("No active Employee…") and are retried on every sync until the Employee is fixed.
+- A punch is matched only to an **Active** Employee whose punch-code field equals `emp_code` and whose device-id field equals `device`. Punches for an unknown or inactive code, or a different device id, show as Failed ("No active Employee…") and are retried on every sync until the Employee is fixed.
 - For the usual Mantra table `dbo.tmpDmpTerminalData`, **Save and read columns** picks `CardNO` (employee code), `In_Out_Time` (punch time), `Mode` (In/Out), `DeviceCode`, `Latitude` and `Longitude`. `EmpCode` and `EmpID` are 0 in that table, so they are not used as the employee code. Check the choices anyway. If a value in your table needs special handling (for example an In/Out code other than the ones listed), change `parse_state` in `app.py`.
 - The ERPNext logo in `static/` belongs to its owner. The Mantra icon is a generic fingerprint drawing, not Mantra's logo.
